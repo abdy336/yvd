@@ -10,12 +10,14 @@ import json
 import os
 import re
 import shutil
+import subprocess
+import sys
 import tempfile
 import threading
 import time
 
 import yt_dlp
-from flask import Flask, Response, jsonify, request, send_file
+from flask import Flask, Response, jsonify, request
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 API_KEY = os.environ.get("API_KEY", "")
@@ -157,44 +159,53 @@ def create():
         return err("error.api.content.too_long")
     token = sign({"u": url, "q": q, "m": mode, "exp": int(time.time()) + 600})
     base = BASE_URL or request.host_url.rstrip("/")
-    ext = "mp3" if mode == "audio" else "mp4"
+    ext = "m4a" if mode == "audio" else "mp4"
     return jsonify(status="tunnel", url=f"{base}/dl?t={token}", filename=f"{safe_name(info.get('title'))}.{ext}")
 
 
 @app.get("/dl")
 def download():
+    """Dosyayı önce bitirip sonra göndermek yerine, indirirken ANINDA akıtır
+    (tünel 100 sn boşta kalınca bağlantıyı kesiyordu)."""
     d = verify(request.args.get("t", ""))
     if not d:
         return err("error.api.auth.jwt.missing", 403)
-    if not slot.acquire(timeout=60):
+    if not slot.acquire(timeout=30):
         return err("error.api.rate_exceeded", 429)
-    tmp = tempfile.mkdtemp(prefix="yt_")
-    try:
-        opts = base_opts()
-        opts["outtmpl"] = os.path.join(tmp, "out.%(ext)s")
-        if d["m"] == "audio":
-            opts["format"] = "bestaudio/best"
-            opts["postprocessors"] = [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "192"}]
-            media, ext = "audio/mpeg", "mp3"
-        else:
-            h = d["q"]
-            opts["format"] = f"bestvideo[height<={h}]+bestaudio/best[height<={h}]/best"
-            opts["merge_output_format"] = "mp4"
-            media, ext = "video/mp4", "mp4"
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            ydl.download([d["u"]])
-        files = os.listdir(tmp)
-        if not files:
-            raise RuntimeError("empty")
-        resp = send_file(os.path.join(tmp, files[0]), mimetype=media, as_attachment=True, download_name=f"video.{ext}")
-        resp.call_on_close(lambda: shutil.rmtree(tmp, ignore_errors=True))
-        return resp
-    except Exception as e:
-        print("DL ERROR:", e, flush=True)
-        shutil.rmtree(tmp, ignore_errors=True)
-        return err("error.api.fetch.fail", 502)
-    finally:
-        slot.release()
+
+    if d["m"] == "audio":
+        fmt, media, ext = "bestaudio[ext=m4a]/bestaudio", "audio/mp4", "m4a"
+    else:
+        h = d["q"]
+        fmt, media, ext = f"best[height<={h}][ext=mp4]/best[ext=mp4]/best", "video/mp4", "mp4"
+
+    cmd = [sys.executable, "-m", "yt_dlp", "-f", fmt, "-o", "-", "--quiet", "--no-warnings",
+           "--no-playlist", "--no-part", "--concurrent-fragments", "4"]
+    if os.path.exists(COOKIES_SRC):
+        cmd += ["--cookies", base_opts().get("cookiefile", COOKIES_SRC)]
+    cmd.append(d["u"])
+
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+    def gen():
+        try:
+            while True:
+                chunk = proc.stdout.read(65536)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            slot.release()
+
+    resp = Response(gen(), mimetype=media)
+    resp.headers["Content-Disposition"] = f'attachment; filename="video.{ext}"'
+    resp.headers["Cache-Control"] = "no-store"
+    resp.headers["X-Accel-Buffering"] = "no"
+    return resp
 
 
 if __name__ == "__main__":
