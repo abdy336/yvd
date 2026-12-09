@@ -163,29 +163,51 @@ def create():
     return jsonify(status="tunnel", url=f"{base}/dl?t={token}", filename=f"{safe_name(info.get('title'))}.{ext}")
 
 
+def video_cmd(url, h):
+    """Video+ses ayrı akışları ffmpeg ile birleştirip ANINDA akıtır (parçalı mp4)."""
+    o = base_opts()
+    o["format"] = (
+        f"bv*[height<={h}][vcodec^=avc1]+ba[ext=m4a]/"
+        f"bv*[height<={h}][ext=mp4]+ba[ext=m4a]/b[height<={h}][ext=mp4]/b"
+    )
+    with yt_dlp.YoutubeDL(o) as ydl:
+        info = ydl.extract_info(url, download=False)
+    fmts = info.get("requested_formats") or [info]
+    cmd = ["ffmpeg", "-loglevel", "error"]
+    for f in fmts:
+        hdr = "".join(f"{k}: {v}\r\n" for k, v in (f.get("http_headers") or {}).items())
+        cmd += ["-headers", hdr, "-reconnect", "1", "-reconnect_streamed", "1",
+                "-reconnect_delay_max", "5", "-i", f["url"]]
+    if len(fmts) == 2:
+        cmd += ["-map", "0:v:0", "-map", "1:a:0"]
+    cmd += ["-c", "copy", "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+            "-f", "mp4", "pipe:1"]
+    return cmd
+
+
 @app.get("/dl")
 def download():
-    """Dosyayı önce bitirip sonra göndermek yerine, indirirken ANINDA akıtır
-    (tünel 100 sn boşta kalınca bağlantıyı kesiyordu)."""
     d = verify(request.args.get("t", ""))
     if not d:
         return err("error.api.auth.jwt.missing", 403)
     if not slot.acquire(timeout=30):
         return err("error.api.rate_exceeded", 429)
-
-    if d["m"] == "audio":
-        fmt, media, ext = "bestaudio[ext=m4a]/bestaudio", "audio/mp4", "m4a"
-    else:
-        h = d["q"]
-        fmt, media, ext = f"best[height<={h}][ext=mp4]/best[ext=mp4]/best", "video/mp4", "mp4"
-
-    cmd = [sys.executable, "-m", "yt_dlp", "-f", fmt, "-o", "-", "--quiet", "--no-warnings",
-           "--no-playlist", "--no-part", "--concurrent-fragments", "4"]
-    if os.path.exists(COOKIES_SRC):
-        cmd += ["--cookies", base_opts().get("cookiefile", COOKIES_SRC)]
-    cmd.append(d["u"])
-
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        if d["m"] == "audio":
+            media, ext = "audio/mp4", "m4a"
+            cmd = [sys.executable, "-m", "yt_dlp", "-f", "bestaudio[ext=m4a]/bestaudio",
+                   "-o", "-", "--quiet", "--no-warnings", "--no-playlist", "--no-part"]
+            if os.path.exists(COOKIES_SRC):
+                cmd += ["--cookies", base_opts().get("cookiefile", COOKIES_SRC)]
+            cmd.append(d["u"])
+        else:
+            media, ext = "video/mp4", "mp4"
+            cmd = video_cmd(d["u"], d["q"])
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)
+    except Exception as e:
+        print("DL ERROR:", e, flush=True)
+        slot.release()
+        return err("error.api.fetch.fail", 502)
 
     def gen():
         try:
